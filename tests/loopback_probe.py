@@ -19,8 +19,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import quote
+import weakref
 
 import httpx
 
@@ -44,6 +46,8 @@ def disposable_synapse(work, interpreter):
         'listeners': [{'port': port, 'tls': True, 'type': 'http', 'bind_addresses': ['127.0.0.1'],
                        'resources': [{'names': ['client'], 'compress': False}]}],
         'enable_registration': True, 'enable_registration_without_verification': True,
+        # The test drives many owner events back-to-back, unlike the human workflow.
+        'rc_message': {'per_second': 2, 'burst_count': 30},
         'default_room_version': '12', 'media_store_path': str(work / 'media'),
         'database': {'name': 'sqlite3', 'args': {'database': str(work / 'synapse.sqlite3')}},
     }))
@@ -53,11 +57,16 @@ def disposable_synapse(work, interpreter):
 
 
 async def exercise(host, tls, home):
+    from approval import clarify_gateway
     from gateway.config import GatewayConfig, Platform
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
-    from gateway.session import SessionSource, build_session_key
+    from gateway.session import SessionSource, SessionStore, build_session_key
+    from gateway.session_authority import LiveSession, SessionAuthority
+    from gateway.session_identity import resolve_identity
     from hermes_cli.plugins import discover_plugins, get_plugin_commands
+    from persistence.conversation.sessions import NewSession
+
     from plugins.platforms.matrix.adapter import _normalize_matrix_bang_command
 
     expected_owner = '@operator:example.test'
@@ -84,15 +93,17 @@ async def exercise(host, tls, home):
         }))['room_id']
         encoded = quote(origin, safe='')
         await req('POST', f'{prefix}/join/{encoded}', owner['access_token'], {})
-        async def send_command(txn, text):
-            kind = 'm.room.message' if plaintext else 'm.room.encrypted'
+        async def send_command(txn, text, room=origin):
+            plain = plaintext and room == origin
+            kind = 'm.room.message' if plain else 'm.room.encrypted'
             # Plaintext uses a real Matrix text event. The encrypted fixture is not valid ciphertext;
             # Hermes gets the decoded test command without any Matrix device credentials.
-            data = ({'msgtype': 'm.text', 'body': text} if plaintext else
+            data = ({'msgtype': 'm.text', 'body': text} if plain else
                     {'algorithm': ALGORITHM, 'ciphertext': 'fixture ciphertext', 'session_id': 'fixture_session'})
-            return (await req('PUT', f'{prefix}/rooms/{encoded}/send/{kind}/{txn}', owner['access_token'], data))['event_id']
+            path = f'{prefix}/rooms/{quote(room, safe="")}/send/{kind}/{txn}'
+            return (await req('PUT', path, owner['access_token'], data))['event_id']
 
-        event_id = await send_command('synthetic-command', '!workroom Real server fixture')
+        event_id = await send_command('synthetic-command', '!workroom new Real server fixture')
         source = SessionSource(platform=Platform.MATRIX, user_id=expected_owner, chat_id=origin,
                                chat_type='dm', message_id=event_id)
         shutil.copytree(HERE, home/'plugins/matrix-workroom', ignore=shutil.ignore_patterns('.git', 'tests', '__pycache__'))
@@ -103,12 +114,14 @@ async def exercise(host, tls, home):
                     'MATRIX_ACCESS_TOKEN': bot['access_token'], 'MATRIX_E2EE_MODE':'required'}
         discover_plugins(force=True)
         assert get_plugin_commands()['workroom']['busy_policy'] == 'dispatch'
-        incoming = _normalize_matrix_bang_command('!workroom Real server fixture')
-        assert incoming == '/workroom Real server fixture'
+        incoming = _normalize_matrix_bang_command('!workroom new Real server fixture')
+        assert incoming == '/workroom new Real server fixture'
         event = MessageEvent(text=incoming, source=source, message_id=event_id)
         runner = object.__new__(GatewayRunner)
         runner.config = GatewayConfig()
-        runner._session_key_for_source = lambda source: build_session_key(source, profile='loopback')
+        runner._session_key_for_source = lambda source: build_session_key(source)
+
+        runner._sessions = {}
         runner._resident_agent_for = lambda session_key: None
         @contextmanager
         def session_scope(context):
@@ -141,15 +154,86 @@ async def exercise(host, tls, home):
                 repeats = await runner._busy_command_turn(event, runner._session_key_for_source(source), None)
                 assert repeats == (True, reply)
 
-                loss_id = await send_command('lost-response', '/workroom Recovery fixture')
+                loss_id = await send_command('lost-response', '/workroom new Recovery fixture')
                 loss_source = replace(source, message_id=loss_id)
-                loss = MessageEvent(text='/workroom Recovery fixture', source=loss_source, message_id=loss_id)
+                loss = MessageEvent(text='/workroom new Recovery fixture', source=loss_source, message_id=loss_id)
                 discard_response = True
                 handled, uncertain = await runner._busy_command_turn(loss, runner._session_key_for_source(source), None)
                 assert handled and uncertain and uncertain.startswith('I could not verify'), uncertain
                 discard_response = False
                 handled, recovered = await runner._busy_command_turn(loss, runner._session_key_for_source(source), None)
                 assert handled and recovered and recovered.startswith('Workroom ready (invited):'), recovered
+                async def operate(txn, action, room=origin):
+                    text = '!workroom ' + action
+                    native = await send_command(txn, text, room)
+                    src = replace(source, chat_id=room, message_id=native)
+                    ev = MessageEvent(text=_normalize_matrix_bang_command(text), source=src, message_id=native)
+                    return await runner._busy_command_turn(ev, runner._session_key_for_source(src), None)
+
+                link = reply.split(': ', 1)[1]
+                ok, listed = await operate('list-open', 'list')
+                assert ok and 'Real server fixture' in listed and 'Recovery fixture' in listed, listed
+                ok, closed = await operate('close', 'close ' + link)
+                assert ok and closed.startswith('Closed:'), closed
+                ok, archived = await operate('archive', 'list closed')
+                assert ok and 'Real server fixture' in archived and 'Recovery fixture' not in archived, archived
+                ok, pulse = await operate('pulse-unknown', 'status')
+                assert ok and pulse.startswith('**🛠 Workroom pulse**'), pulse
+                assert 'Real server fixture' in pulse and 'Recovery fixture' in pulse, pulse
+                assert '❔ **Status unknown**' in pulse and '🔒 closed' in pulse, pulse
+                ok, reopened = await operate('reopen', 'reopen ' + link)
+                assert ok and reopened.startswith('Reopened:'), reopened
+                # Rejoining requires a genuine new Matrix invite; close/reopen did not send one.
+                dest_id = next(room for room in (await req('GET', f'{prefix}/joined_rooms', bot['access_token']))['joined_rooms']
+                               if f'/{quote(room, safe="!")}?via=' in link)
+                dest_segment = quote(dest_id, safe='')
+                await req('POST', f'{prefix}/join/{dest_segment}', owner['access_token'], {})
+                class FixtureTransport(SimpleNamespace):
+                    pass
+
+                transport = FixtureTransport(platform=Platform.MATRIX, is_connected=True, _dm_auto_thread=False,
+                                             _dm_mention_threads=False, _pending_messages={})
+                runner._owning_profile = lambda adapter, platform: (True, 'default')
+                target = replace(source, chat_id=dest_id)
+                resolve_identity(target, runner=runner, adapter=transport)
+                runner.session_store = SessionStore(home / 'sessions', runner.config)
+                entry = None
+                try:
+                    # Exercise the actual SQLite projection and a real native typed prompt; only
+                    # the running agent is a held fixture, so no provider is contacted.
+                    entry = await asyncio.to_thread(runner.session_store.get_or_create_session, target)
+                    store = runner.session_store._scoped_persistence()
+                    assert store is not None
+                    if store.sessions.get(entry.session_id) is None:
+                        store.sessions.create(NewSession(session_id=entry.session_id, source='matrix'))
+                    authority = SessionAuthority(runner, profile_id=str(home), instance_id='fixture',
+                                                 epoch=1, persistence=store)
+                    runner.session_authority = authority
+                    authority.sessions[entry.session_id] = LiveSession(target, entry.session_key)
+                    runner._sessions[entry.session_key] = SimpleNamespace(turn=SimpleNamespace(agent=object()),
+                        conversation=SimpleNamespace(queued_events=[]))
+                    clarify_gateway.register('fixture-text', entry.session_key, 'private text fixture', None, authority={})
+                    pending_id = await send_command('verified-pulse', '!workroom status')
+                    cmd_source = replace(source, message_id=pending_id)
+                    resolve_identity(cmd_source, runner=runner, adapter=transport)
+                    pending_ev = MessageEvent(text='/workroom status', source=cmd_source, message_id=pending_id)
+                    with patch('gateway.run._gateway_runner_ref', weakref.ref(runner)):
+                        ok, pulse = await runner._busy_command_turn(pending_ev, runner._session_key_for_source(cmd_source), None)
+                    assert ok and pulse and '💬 **Waiting for input**' in pulse and 'Real server fixture' in pulse, pulse
+                    assert 'private text fixture' not in pulse, pulse
+                    print(pulse)
+                finally:
+                    if entry is not None:
+                        clarify_gateway.clear_session(entry.session_key)
+                    runner.session_store.close_all_db_handles()
+                    del runner.session_store
+                ok, local = await operate('close-here', 'close here', dest_id)
+                assert ok and local.startswith('Closed:'), local
+                ok, local = await operate('reopen-here', 'reopen here', dest_id)
+                assert ok and local.startswith('Reopened:'), local
+                await req('POST', f'{prefix}/rooms/{dest_segment}/leave', owner['access_token'], {})
+                ok, invitation = await operate('reinvite', 'reinvite ' + link)
+                assert ok and invitation.startswith('Invite verified (invited):'), invitation
                 assert not active.done()
             created = await req('GET', f'{prefix}/joined_rooms', bot['access_token'])
             assert len(created['joined_rooms']) == 3, created
@@ -174,6 +258,7 @@ async def exercise(host, tls, home):
                 active.cancel()
                 await asyncio.gather(active, return_exceptions=True)
     print('PASS: real Hermes plugin discovery, Matrix ! parsing and busy handler, real TLS Synapse v12 create/readback, '
+          'verified list, status with native prompt and unknown fallback, close/reopen by link or here, and re-invite; '
           'no duplicates after replays, lost response recovered from real state, owner accepted invite, '
           'distinct room keys, held turn finished normally; '
           + ('plaintext origin with configured opt-in' if plaintext else 'encrypted origin fixture'))

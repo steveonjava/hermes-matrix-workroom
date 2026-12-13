@@ -11,7 +11,7 @@ import re
 import sqlite3
 import stat
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -22,10 +22,10 @@ from plugins.plugin_storage import plugin_data_dir
 NAME = 'matrix-workroom'
 STAMP = 'org.hermes.matrix_workroom.request'
 ENCRYPTION = 'm.megolm.v1.aes-sha2'
-USAGE = 'Usage: /workroom <name> (1–64 printable characters on one line).'
+
 DENIED = ('Use this command as the configured owner in an invite-only room with just you and this Hermes agent. '
           'The origin must be encrypted unless the profile explicitly allows a private unencrypted origin.')
-UNAVAILABLE = 'Workroom creation is not configured for this Matrix profile.'
+UNAVAILABLE = 'Workroom is not configured for this Matrix profile.'
 FAILED = 'Workroom preflight failed; no create request was sent by this attempt.'
 UNKNOWN = ('I could not verify this workroom. Check your Matrix invites before sending a new command; '
            'this message will not be used to create a second room.')
@@ -40,6 +40,40 @@ log = logging.getLogger(__name__)
 
 class Unverified(ValueError):
     pass
+
+
+HELP = '''**🛠 Workroom help**
+• `!workroom new <name>` — create a private, encrypted workroom.
+• `!workroom list` — show open workrooms and your membership.
+• `!workroom list closed` — show closed workrooms.
+• `!workroom status` — see which rooms are running or need you.
+• `!workroom close <target>` — remove a room from the open list.
+• `!workroom reopen <target>` — put it back on the open list.
+• `!workroom reinvite <room link>` — get an invite back to a room you left.
+• `!workroom help` — show this help.
+
+Use `here` for close or reopen inside that workroom, or paste its Matrix link.
+Close and reopen change only the list; they don't stop a turn or change membership.
+`/workroom` also works if your client sends slash commands to the bot.'''
+
+
+def parse_args(raw):
+    if not isinstance(raw, str) or len(raw) > 1024 or not raw.isprintable():
+        return None
+    parts = raw.split(maxsplit=1)
+    if not parts:
+        return None
+    verb = parts[0].lower()
+    value = parts[1].strip() if len(parts) == 2 else ''
+    if verb == 'new' and 1 <= len(value) <= 64:
+        return verb, value
+    if (verb == 'list' and value in ('', 'closed')) or (verb == 'status' and not value):
+        return verb, value
+    if verb in ('close', 'reopen') and value == 'here':
+        return verb, value
+    if verb in ('close', 'reopen', 'reinvite') and room_from_link(value):
+        return verb, value
+    return None
 
 
 def matches(pattern, value):
@@ -77,20 +111,46 @@ def room_path(room_id):
     return f'{BASE}/rooms/{quote(room_id, safe="")}'
 
 
+def room_link(room_id, via):
+    return f'https://matrix.to/#/{quote(room_id, safe="!")}?via={quote(via, safe="")}'
+
+
+def room_from_link(value):
+    if not value.startswith('https://matrix.to/#/'):
+        return None
+    path = value[len('https://matrix.to/#/'):].partition('?')[0]
+    # This is a local identifier parser, never a URL the plugin visits. Refuse event paths.
+    if '/' in path:
+        return None
+    room = unquote(path, errors='replace')
+    return room if matches(ROOM_ID, room) else None
+
+
 def link(room_id, via, membership):
     status = 'invited' if membership == 'invite' else 'joined'
-    return f'Workroom ready ({status}): https://matrix.to/#/{quote(room_id, safe="!")}?via={quote(via, safe="")}'
+    return f'Workroom ready ({status}): {room_link(room_id, via)}'
+
+
+def receipt_path(*, create=False):
+    path = plugin_data_dir(NAME) / 'requests.sqlite3'
+    if create:
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            pass
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    if not stat.S_ISREG(mode) or (os.name == 'posix' and mode & 0o077):
+        raise Unverified('receipt file is not private and regular')
+    return path
 
 
 def ledger(operation, key, room_id=None):
-    path = plugin_data_dir(NAME) / 'requests.sqlite3'
-    try:
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except FileExistsError:
-        pass
-    mode = path.lstat().st_mode
-    if not stat.S_ISREG(mode) or (os.name == 'posix' and mode & 0o077):
-        raise Unverified('receipt file is not private and regular')
+    path = receipt_path(create=True)
     with closing(sqlite3.connect(path, timeout=0.75, isolation_level=None)) as db:
         db.execute('PRAGMA synchronous=FULL')
         db.execute('CREATE TABLE IF NOT EXISTS requests (request_key TEXT PRIMARY KEY, room_id TEXT)')
@@ -175,7 +235,7 @@ def is_encrypted_private(state):
             and state_value(state, 'm.room.join_rules', 'join_rule') == 'invite')
 
 
-async def native_origin(matrix, room_id, event_id, owner, bot, title, allow_unencrypted):
+async def native_origin(matrix, room_id, event_id, owner, bot, operation, allow_unencrypted):
     event = await matrix.request('GET', f'{room_path(room_id)}/event/{quote(event_id, safe="")}')
     sent = event.get('origin_server_ts')
     if (event.get('sender') != owner or event.get('event_id') != event_id
@@ -196,7 +256,7 @@ async def native_origin(matrix, room_id, event_id, owner, bot, title, allow_unen
             or not isinstance(body, str) or not body.isprintable()):
             return False
         words = body.split(maxsplit=1)
-        if len(words) != 2 or words[0].lower() not in ('!workroom', '/workroom') or words[1].strip() != title:
+        if len(words) != 2 or words[0].lower() not in ('!workroom', '/workroom') or parse_args(words[1]) != operation:
             return False
     state = await matrix.state(room_id)
     if (state_value(state, 'm.room.join_rules', 'join_rule') != 'invite'
@@ -208,26 +268,31 @@ async def native_origin(matrix, room_id, event_id, owner, bot, title, allow_unen
     return not any(event_type == 'm.room.encryption' for event_type, _ in state)
 
 
-async def readback(matrix, room_id, title, owner, bot, key):
+async def verified_room(matrix, room_id, owner, bot, key, *, new_title=None):
     state = await matrix.state(room_id)
     members = active_members(state)
     creator = state.get(('m.room.create', ''), {})
-    if (not is_encrypted_private(state) or members.get(bot) != 'join' or set(members) != {owner, bot}
-        or members[owner] not in ('invite', 'join') or creator.get('sender') != bot
+    member = state.get(('m.room.member', owner), {}).get('content', {}).get('membership')
+    title = state_value(state, 'm.room.name', 'name')
+    if (not is_encrypted_private(state) or members.get(bot) != 'join' or set(members) - {owner, bot}
+        or member not in ('invite', 'join', 'leave') or creator.get('sender') != bot
         or state_value(state, 'm.room.create', STAMP) != key
         or state_value(state, 'm.room.create', 'm.federate') is not False
         or state_value(state, 'm.room.history_visibility', 'history_visibility') != 'joined'
         or state_value(state, 'm.room.guest_access', 'guest_access') != 'forbidden'
-        or state_value(state, 'm.room.name', 'name') != title):
-        raise Unverified('new room policy did not match')
+        or not isinstance(title, str) or not title.isprintable() or not 1 <= len(title) <= 64
+        or (new_title is not None and (member not in ('join', 'invite') or title != new_title))
+        or (new_title is None and any(k == 'm.room.member' and mxid not in {owner, bot} for k, mxid in state))):
+        raise Unverified('workroom policy did not match')
     visibility = await matrix.request('GET', f'{BASE}/directory/list/room/{quote(room_id, safe="")}')
     if visibility.get('visibility') != 'private':
-        raise Unverified('new room listed publicly')
-    return members[owner]
+        raise Unverified('room listed publicly')
+    return title, member
 
 
-async def create_workroom(ctx, raw_args, source):
+async def execute_command(ctx, operation, source):
     maybe_created = False
+    verb, title = operation
     try:
         platform = getattr(source, 'platform', None)
         origin, event = getattr(source, 'chat_id', None), getattr(source, 'message_id', None)
@@ -239,9 +304,7 @@ async def create_workroom(ctx, raw_args, source):
             return UNAVAILABLE
         if getattr(source, 'user_id', None) != owner:
             return DENIED
-        if not isinstance(raw_args, str) or not raw_args.isprintable() or not 1 <= len(raw_args.strip()) <= 64:
-            return USAGE
-        title = raw_args.strip()
+
         allow_unencrypted = (await asyncio.to_thread(ctx.get_config, 'allow_unencrypted_origin', False)) is True
         bot = get_secret('MATRIX_USER_ID')
         host = (get_secret('MATRIX_HOMESERVER') or '').rstrip('/')
@@ -258,9 +321,12 @@ async def create_workroom(ctx, raw_args, source):
             matrix = Matrix(client)
             profile = await matrix.request('GET', f'{BASE}/account/whoami')
             if profile.get('user_id') != bot or not await native_origin(
-                matrix, origin, event, owner, bot, title, allow_unencrypted,
+                matrix, origin, event, owner, bot, operation, allow_unencrypted,
             ):
                 return DENIED
+            if verb != 'new':
+                from .lifecycle import manage
+                return await manage(matrix, owner, bot, source, operation, key)
             won, room = await asyncio.to_thread(ledger, 'reserve', key)
             maybe_created = True
             if won:
@@ -273,11 +339,15 @@ async def create_workroom(ctx, raw_args, source):
                 room = await matrix.find(key)
             if room is None or room == origin:
                 return UNKNOWN
-            membership = await readback(matrix, room, title, owner, bot, key)
+            _, membership = await verified_room(matrix, room, owner, bot, key, new_title=title)
             if not won:
                 await asyncio.to_thread(ledger, 'record', key, room)
             return link(room, server(bot), membership)
     except Exception as exc:
         # Never send remote response bodies, URLs, account ids, credentials, or titles to logs/chat.
         log.info('matrix-workroom outcome=unverified error_class=%s', type(exc).__name__)
+        if verb == 'reinvite':
+            return 'Could not verify the invite. Check your invites before trying again.'
+        if verb != 'new':
+            return 'Could not verify the workroom operation. Check the list before retrying.'
         return UNKNOWN if maybe_created else FAILED

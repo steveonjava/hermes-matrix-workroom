@@ -81,6 +81,9 @@ class Homeserver:
         self.destination_visibility = None
         self.destination = DEST
         self.events = {EVENT}
+        self.owner_membership = 'invite'
+        self.wrong_stamp = False
+        self.drop_after_invite = False
 
     async def __call__(self, request):
         assert request.url.host == 'matrix.example.test'
@@ -118,17 +121,23 @@ class Homeserver:
             return httpx.Response(200, json={})
         if self.ready and not self.hide_readback:
             c = self.ready
+            if path == f'/rooms/{self.destination}/invite' and request.method == 'POST':
+                assert json.loads(request.content) == {'user_id': OWNER}
+                self.owner_membership = 'invite'
+                if self.drop_after_invite:
+                    raise httpx.ReadTimeout('fixture lost invite response', request=request)
+                return httpx.Response(200, json={})
             if path == f'/rooms/{self.destination}/state/m.room.create/':
                 return httpx.Response(200, json=c['creation_content'])
             if path == f'/directory/list/room/{self.destination}':
                 return httpx.Response(200, json={'visibility': self.destination_visibility or c['visibility']})
             if path == f'/rooms/{self.destination}/state':
                 data = [
-                    state_event('m.room.create', c['creation_content']),
+                    state_event('m.room.create', c['creation_content'] | ({STAMP:'wrong'} if self.wrong_stamp else {})),
                     state_event('m.room.name', {'name': c['name']}),
                     state_event('m.room.member', {'membership': 'join'}, BOT),
                     state_event('m.room.join_rules', {'join_rule': 'invite' if c['preset']=='private_chat' else 'public'}),
-                    *(state_event('m.room.member', {'membership': 'invite'}, target) for target in c['invite']),
+                    *(state_event('m.room.member', {'membership': self.owner_membership}, target) for target in c['invite']),
                     *(state_event(s['type'], s['content'], s['state_key']) for s in c['initial_state']),
                 ]
                 if self.bad_readback:
@@ -153,7 +162,108 @@ class CommandExecution(unittest.IsolatedAsyncioTestCase):
                                          side_effect=lambda **kw: original(transport=native, **kw)))
 
     async def command(self, title='A workroom', **changes):
-        return await self.ctx.commands['workroom'][0](title, source=message_source(**changes))
+        return await self.operate('new ' + title, **changes)
+
+    async def operate(self, text, **changes):
+        return await self.ctx.commands['workroom'][0](text, source=message_source(**changes))
+
+    async def test_help_and_typos_never_create_a_room(self):
+        for text in ('', 'help', 'lsit', 'close', 'status extra'):
+            reply = await self.operate(text)
+            self.assertIn('!workroom new <name>', reply)
+            self.assertIn('!workroom status', reply)
+        self.assertEqual(self.hs.calls, [])
+
+    async def test_explicit_new_uses_only_the_remainder_as_title(self):
+        reply = await self.operate('new A workroom')
+        self.assertIn('Workroom ready', reply)
+        self.assertEqual(self.hs.creates[0]['name'], 'A workroom')
+
+    async def lifecycle_event(self, text, i):
+        event = f'$lifecycle-{i}'
+        self.hs.events.add(event)
+        return await self.operate(text, message_id=event)
+
+    async def test_existing_receipt_is_listed_and_close_reopen_only_change_list(self):
+        exact = await self.command()
+        address = exact.split(': ', 1)[1]
+        self.assertIn('A workroom', await self.lifecycle_event('list', 1))
+        self.assertIn('Closed', await self.lifecycle_event('close ' + address, 2))
+        self.assertNotIn(address, await self.lifecycle_event('list', 3))
+        self.assertIn(address, await self.lifecycle_event('list closed', 4))
+        self.assertIn('Reopened', await self.lifecycle_event('reopen ' + address, 5))
+        await self.lifecycle_event('close ' + address, 2)  # a redelivery after reopen is not a new close
+        self.assertIn(address, await self.lifecycle_event('list', 6))
+        self.assertEqual([(m,p) for m,p in self.hs.calls if m != 'GET'], [('POST','/createRoom')])
+        self.assertEqual(await self.command(), exact, 'closing must not remove dedupe receipts')
+        self.assertEqual(len(self.hs.creates), 1)
+
+    async def test_reinvite_reuses_verified_room_and_preserves_closed_state(self):
+        address = (await self.command()).split(': ', 1)[1]
+        await self.lifecycle_event('close ' + address, 1)
+        self.hs.owner_membership = 'leave'
+        self.hs.drop_after_invite = True
+        result = await self.lifecycle_event('reinvite ' + address, 2)
+        self.assertIn('verified', result)
+        self.hs.drop_after_invite = False
+        self.assertIn('Already invited', await self.lifecycle_event('reinvite ' + address, 2))
+        self.assertIn(address, await self.lifecycle_event('list closed', 3))
+        self.assertEqual(self.hs.calls.count(('POST',f'/rooms/{DEST}/invite')), 1)
+
+    async def test_management_refuses_unbound_targets_and_membership_drift(self):
+        address = (await self.command()).split(': ', 1)[1]
+        self.hs.owner_membership = 'leave'
+        for i, bad in enumerate(('https://wrong.example/#/!other', 'https://matrix.to/#/!other', 'here')):
+            response = await self.lifecycle_event('close ' + bad, i)
+            self.assertNotIn('Closed:', response)
+        self.hs.wrong_stamp = True
+        self.assertNotIn(address, await self.lifecycle_event('list', 10))
+        self.assertNotIn('Invite verified', await self.lifecycle_event('reinvite ' + address, 11))
+        self.hs.wrong_stamp = False
+        self.hs.owner_membership = 'ban'
+        self.assertNotIn('Invite verified', await self.lifecycle_event('reinvite ' + address, 12))
+        self.assertEqual(self.hs.calls.count(('POST',f'/rooms/{DEST}/invite')), 0)
+
+    async def test_management_keeps_plaintext_native_event_and_owner_checks(self):
+        address = (await self.command()).split(': ', 1)[1]
+        self.plaintext_origin(body='!workroom close ' + address)
+        self.ctx.settings['allow_unencrypted_origin'] = True
+        self.assertIn('configured owner', await self.lifecycle_event('list', 1))
+        self.plaintext_origin(body='!workroom list')
+        self.assertIn(address, await self.lifecycle_event('list', 2))
+        self.assertIn('configured owner', await self.operate('list', user_id='@person:example.test'))
+
+    async def test_status_compact_rows_keep_closed_work_that_needs_attention(self):
+        from workroom_candidate.lifecycle import Room, format_status
+
+        names = [('Done', 'idle', True), ('Paused', 'question', True), ('Build', 'running', False),
+                 ('Wait', 'input', False), ('Overdue', 'unknown', False), ('Ready', 'idle', False)]
+        rows = [Room('!' + name, '', closed, name, 'join') for name, _, closed in names]
+        now = 1_900_000_000
+        data = {'!' + name: (kind, now - 180) for name, kind, _ in names}
+        lines = format_status(rows, data, 'example.test', now)
+        self.assertEqual(lines[0], '**🛠 Workroom pulse**')
+        self.assertIn('❓ **Needs answer**', lines[1])
+        self.assertIn('🔒 closed', lines[1])
+        self.assertIn('3m ago', lines[1])
+        self.assertIn('💬 **Waiting for input**', lines[2])
+        self.assertIn('⚙️ **Running**', lines[3])
+        self.assertIn('❔ **Status unknown**', lines[4])
+        self.assertIn('💤 **Idle**', lines[5])
+        self.assertIn('📦 1 closed and idle', lines[6])
+        self.assertNotIn('Done', '\n'.join(lines))
+
+    async def test_title_cannot_create_extra_links_or_mentions_in_native_matrix_output(self):
+        from plugins.platforms.matrix.adapter import MatrixAdapter
+        from workroom_candidate.lifecycle import Room, name_link
+
+        adapter = object.__new__(MatrixAdapter)
+        adapter._allow_room_mentions = True
+        room = Room(DEST, '', False, 'x] @room @outsider:example.test [y](https://invalid.test)', 'join')
+        content = adapter._build_text_message_content(name_link(room, 'example.test'))
+        self.assertNotIn('m.mentions', content)
+        self.assertEqual(content['formatted_body'].count('<a href='), 1)
+        self.assertIn('https://matrix.to/', content['formatted_body'])
 
     async def test_creates_and_reads_back_one_private_encrypted_room(self):
         homeserver = self.hs
@@ -176,12 +286,12 @@ class CommandExecution(unittest.IsolatedAsyncioTestCase):
                         {'is_bot':True}, {'message_id': None}, {'chat_id': '!path?bad'}):
             with self.subTest(changes=changes):
                 self.assertIn('configured owner', await self.command(**changes))
-        self.assertIn('configured owner', await self.ctx.commands['workroom'][0]('A room', source=None))
+        self.assertIn('configured owner', await self.ctx.commands['workroom'][0]('new A room', source=None))
         self.clients.assert_not_called()
 
     async def test_bad_title_is_refused_before_client(self):
         for title in ('', ' ', 'two\nlines', 'a\u202eb', 'x'*65):
-            self.assertTrue((await self.command(title)).startswith('Usage:'))
+            self.assertIn('!workroom new <name>', await self.command(title))
         self.clients.assert_not_called()
 
     async def test_bad_origin_or_encryption_mode_does_not_use_token(self):
@@ -214,7 +324,7 @@ class CommandExecution(unittest.IsolatedAsyncioTestCase):
     def plaintext_origin(self, **content):
         self.hs.origin_encrypted = False
         self.hs.alter_event = {'type': 'm.room.message',
-                               'content': {'msgtype': 'm.text', 'body': '!workroom A workroom'} | content}
+                               'content': {'msgtype': 'm.text', 'body': '!workroom new A workroom'} | content}
 
     async def test_plaintext_requires_literal_boolean_opt_in(self):
         self.plaintext_origin()
@@ -239,13 +349,13 @@ class CommandExecution(unittest.IsolatedAsyncioTestCase):
 
     async def test_opt_in_checks_the_native_plaintext_command(self):
         self.ctx.settings['allow_unencrypted_origin'] = True
-        for content in ({'body':'/workroom Different title'}, {'body':'!other A workroom'},
+        for content in ({'body':'/workroom new Different title'}, {'body':'!other new A workroom'},
                         {'msgtype':'m.notice'}, {'m.relates_to':{'rel_type':'m.replace'}},
-                        {'body':'!workroom\nA workroom'}):
+                        {'body':'!workroom\nnew A workroom'}):
             with self.subTest(content=content):
                 self.plaintext_origin(**content)
                 self.assertIn('configured owner', await self.command())
-        self.plaintext_origin(body='/workroom A workroom')
+        self.plaintext_origin(body='/workroom new A workroom')
         self.assertIn('Workroom ready', await self.command())
         self.assertEqual(len(self.hs.creates), 1)
 

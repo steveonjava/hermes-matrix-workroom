@@ -1,8 +1,8 @@
 name: matrix-workroom
-version: 0.2.0
+version: 0.3.0
 manifest_version: 2
 api_version: 1
-description: Create a private, encrypted Matrix workroom beside a running Hermes turn.
+description: Create, manage and check activity in private, encrypted Matrix workrooms.
 license: MIT
 tags: [matrix, gateway, commands]
 python_dependencies:
@@ -11,7 +11,7 @@ config_schema:
   owner_mxid:
     type: str
     default: ''
-    description: The single Matrix user allowed to create workrooms on this agent.
+    description: The single Matrix user allowed to create and manage workrooms on this agent.
   allow_unencrypted_origin:
     type: bool
     default: false
