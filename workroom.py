@@ -23,7 +23,8 @@ NAME = 'matrix-workroom'
 STAMP = 'org.hermes.matrix_workroom.request'
 ENCRYPTION = 'm.megolm.v1.aes-sha2'
 USAGE = 'Usage: /workroom <name> (1–64 printable characters on one line).'
-DENIED = 'Use this command as the configured owner in a private, encrypted room with this Hermes agent.'
+DENIED = ('Use this command as the configured owner in an invite-only room with just you and this Hermes agent. '
+          'The origin must be encrypted unless the profile explicitly allows a private unencrypted origin.')
 UNAVAILABLE = 'Workroom creation is not configured for this Matrix profile.'
 FAILED = 'Workroom preflight failed; no create request was sent by this attempt.'
 UNKNOWN = ('I could not verify this workroom. Check your Matrix invites before sending a new command; '
@@ -174,16 +175,37 @@ def is_encrypted_private(state):
             and state_value(state, 'm.room.join_rules', 'join_rule') == 'invite')
 
 
-async def native_origin(matrix, room_id, event_id, owner, bot):
+async def native_origin(matrix, room_id, event_id, owner, bot, title, allow_unencrypted):
     event = await matrix.request('GET', f'{room_path(room_id)}/event/{quote(event_id, safe="")}')
     sent = event.get('origin_server_ts')
     if (event.get('sender') != owner or event.get('event_id') != event_id
-        or event.get('room_id', room_id) != room_id or event.get('type') != 'm.room.encrypted'
+        or event.get('room_id', room_id) != room_id or 'state_key' in event
         or type(sent) is not int or not -60 <= time.time() - sent / 1000 <= 600
         or (isinstance(event.get('unsigned'), dict) and 'redacted_because' in event['unsigned'])):
         return False
+    kind = event.get('type')
+    if kind != 'm.room.encrypted':
+        if not allow_unencrypted or kind != 'm.room.message':
+            return False
+        content = event.get('content')
+        if not isinstance(content, dict) or content.get('msgtype') != 'm.text' or 'm.new_content' in content:
+            return False
+        relation = content.get('m.relates_to', {})
+        body = content.get('body')
+        if (not isinstance(relation, dict) or relation.get('rel_type') == 'm.replace'
+            or not isinstance(body, str) or not body.isprintable()):
+            return False
+        words = body.split(maxsplit=1)
+        if len(words) != 2 or words[0].lower() not in ('!workroom', '/workroom') or words[1].strip() != title:
+            return False
     state = await matrix.state(room_id)
-    return is_encrypted_private(state) and active_members(state) == {owner: 'join', bot: 'join'}
+    if (state_value(state, 'm.room.join_rules', 'join_rule') != 'invite'
+        or active_members(state) != {owner: 'join', bot: 'join'}):
+        return False
+    if kind == 'm.room.encrypted':
+        return state_value(state, 'm.room.encryption', 'algorithm') == ENCRYPTION
+    # The exception is for genuinely unencrypted rooms, not a plaintext event in an encrypted room.
+    return not any(event_type == 'm.room.encryption' for event_type, _ in state)
 
 
 async def readback(matrix, room_id, title, owner, bot, key):
@@ -220,6 +242,7 @@ async def create_workroom(ctx, raw_args, source):
         if not isinstance(raw_args, str) or not raw_args.isprintable() or not 1 <= len(raw_args.strip()) <= 64:
             return USAGE
         title = raw_args.strip()
+        allow_unencrypted = (await asyncio.to_thread(ctx.get_config, 'allow_unencrypted_origin', False)) is True
         bot = get_secret('MATRIX_USER_ID')
         host = (get_secret('MATRIX_HOMESERVER') or '').rstrip('/')
         token = get_secret('MATRIX_ACCESS_TOKEN')
@@ -234,7 +257,9 @@ async def create_workroom(ctx, raw_args, source):
         ) as client:
             matrix = Matrix(client)
             profile = await matrix.request('GET', f'{BASE}/account/whoami')
-            if profile.get('user_id') != bot or not await native_origin(matrix, origin, event, owner, bot):
+            if profile.get('user_id') != bot or not await native_origin(
+                matrix, origin, event, owner, bot, title, allow_unencrypted,
+            ):
                 return DENIED
             won, room = await asyncio.to_thread(ledger, 'reserve', key)
             maybe_created = True

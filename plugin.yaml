@@ -1,5 +1,5 @@
 name: matrix-workroom
-version: 0.1.0
+version: 0.2.0
 manifest_version: 2
 api_version: 1
 description: Create a private, encrypted Matrix workroom beside a running Hermes turn.
@@ -12,3 +12,7 @@ config_schema:
     type: str
     default: ''
     description: The single Matrix user allowed to create workrooms on this agent.
+  allow_unencrypted_origin:
+    type: bool
+    default: false
+    description: Allow commands from an invite-only plaintext room with just the owner and bot. New workrooms are always encrypted.

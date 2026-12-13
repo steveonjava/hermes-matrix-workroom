@@ -62,6 +62,7 @@ async def exercise(host, tls, home):
 
     expected_owner = '@operator:example.test'
     prefix = '/_matrix/client/v3'
+    plaintext = os.environ.get('WORKROOM_TEST_PLAINTEXT') == '1'
     async with httpx.AsyncClient(base_url=host, verify=tls, trust_env=False, timeout=5) as admin:
         async def req(method, path, token=None, body=None):
             headers = {'Authorization': f'Bearer {token}'} if token else None
@@ -77,20 +78,26 @@ async def exercise(host, tls, home):
         assert owner['user_id'] == expected_owner
         origin = (await req('POST', f'{prefix}/createRoom', bot['access_token'], {
             'name': 'Origin', 'preset': 'private_chat', 'invite': [expected_owner],
-            'initial_state': [{'type':'m.room.encryption', 'state_key':'', 'content':{'algorithm':ALGORITHM}}],
+            'initial_state': [] if plaintext else [
+                {'type':'m.room.encryption', 'state_key':'', 'content':{'algorithm':ALGORITHM}},
+            ],
         }))['room_id']
         encoded = quote(origin, safe='')
         await req('POST', f'{prefix}/join/{encoded}', owner['access_token'], {})
-        # Synapse validates that this event exists and has the real Matrix event type. This is NOT
-        # valid ciphertext and no bot device is configured; Hermes gets the fixture decoded command.
-        event_id = (await req('PUT', f'{prefix}/rooms/{encoded}/send/m.room.encrypted/synthetic-command',
-                              owner['access_token'], {'algorithm': ALGORITHM, 'ciphertext': 'fixture ciphertext',
-                                                     'session_id': 'fixture_session'}))['event_id']
+        async def send_command(txn, text):
+            kind = 'm.room.message' if plaintext else 'm.room.encrypted'
+            # Plaintext uses a real Matrix text event. The encrypted fixture is not valid ciphertext;
+            # Hermes gets the decoded test command without any Matrix device credentials.
+            data = ({'msgtype': 'm.text', 'body': text} if plaintext else
+                    {'algorithm': ALGORITHM, 'ciphertext': 'fixture ciphertext', 'session_id': 'fixture_session'})
+            return (await req('PUT', f'{prefix}/rooms/{encoded}/send/{kind}/{txn}', owner['access_token'], data))['event_id']
+
+        event_id = await send_command('synthetic-command', '!workroom Real server fixture')
         source = SessionSource(platform=Platform.MATRIX, user_id=expected_owner, chat_id=origin,
                                chat_type='dm', message_id=event_id)
         shutil.copytree(HERE, home/'plugins/matrix-workroom', ignore=shutil.ignore_patterns('.git', 'tests', '__pycache__'))
         (home/'config.yaml').write_text(json.dumps({'plugins': {'enabled': ['matrix-workroom'], 'entries':{
-            'matrix-workroom': {'settings':{'owner_mxid':expected_owner}},
+            'matrix-workroom': {'settings':{'owner_mxid':expected_owner, 'allow_unencrypted_origin':plaintext}},
         }}}))
         settings = {'MATRIX_HOMESERVER': host, 'MATRIX_USER_ID': bot['user_id'],
                     'MATRIX_ACCESS_TOKEN': bot['access_token'], 'MATRIX_E2EE_MODE':'required'}
@@ -134,9 +141,7 @@ async def exercise(host, tls, home):
                 repeats = await runner._busy_command_turn(event, runner._session_key_for_source(source), None)
                 assert repeats == (True, reply)
 
-                loss_id = (await req('PUT', f'{prefix}/rooms/{encoded}/send/m.room.encrypted/lost-response',
-                                     owner['access_token'], {'algorithm': ALGORITHM, 'ciphertext': 'second fixture',
-                                                             'session_id':'fixture_session'}))['event_id']
+                loss_id = await send_command('lost-response', '/workroom Recovery fixture')
                 loss_source = replace(source, message_id=loss_id)
                 loss = MessageEvent(text='/workroom Recovery fixture', source=loss_source, message_id=loss_id)
                 discard_response = True
@@ -170,7 +175,8 @@ async def exercise(host, tls, home):
                 await asyncio.gather(active, return_exceptions=True)
     print('PASS: real Hermes plugin discovery, Matrix ! parsing and busy handler, real TLS Synapse v12 create/readback, '
           'no duplicates after replays, lost response recovered from real state, owner accepted invite, '
-          'distinct room keys, held turn finished normally')
+          'distinct room keys, held turn finished normally; '
+          + ('plaintext origin with configured opt-in' if plaintext else 'encrypted origin fixture'))
 
 
 def main():

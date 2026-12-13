@@ -41,6 +41,7 @@ def load_plugin():
 class CaptureContext:
     def __init__(self):
         self.commands = {}
+        self.settings: dict[str, object] = {'owner_mxid': OWNER}
 
     def register_command(self, name, handler, **kwargs):
         self.commands[name] = (handler, kwargs)
@@ -49,7 +50,7 @@ class CaptureContext:
         pass
 
     def get_config(self, key, default=None):
-        return OWNER if key == 'owner_mxid' else default
+        return self.settings.get(key, default)
 
 
 def message_source(**changes):
@@ -68,6 +69,8 @@ class Homeserver:
         self.calls = []
         self.creates = []
         self.extra_members = []
+        self.origin_encrypted = True
+        self.origin_join_rule = 'invite'
         self.whoami = BOT
         self.alter_event = {}
         self.ready = None
@@ -107,8 +110,8 @@ class Homeserver:
             return httpx.Response(200, json=[
                 state_event('m.room.member', {'membership': 'join'}, BOT),
                 state_event('m.room.member', {'membership': 'join'}, OWNER, OWNER),
-                state_event('m.room.encryption', {'algorithm': ALGORITHM}),
-                state_event('m.room.join_rules', {'join_rule': 'invite'}),
+                *([state_event('m.room.encryption', {'algorithm': ALGORITHM})] if self.origin_encrypted else []),
+                state_event('m.room.join_rules', {'join_rule': self.origin_join_rule}),
                 *self.extra_members,
             ])
         if path == f'/rooms/{ORIGIN}/state/m.room.create/':
@@ -206,6 +209,71 @@ class CommandExecution(unittest.IsolatedAsyncioTestCase):
     async def test_pending_third_invite_invalidates_origin_room(self):
         self.hs.extra_members.append(state_event('m.room.member', {'membership':'invite'}, '@other:example.test'))
         self.assertIn('configured owner', await self.command())
+        self.assertFalse(self.hs.creates)
+
+    def plaintext_origin(self, **content):
+        self.hs.origin_encrypted = False
+        self.hs.alter_event = {'type': 'm.room.message',
+                               'content': {'msgtype': 'm.text', 'body': '!workroom A workroom'} | content}
+
+    async def test_plaintext_requires_literal_boolean_opt_in(self):
+        self.plaintext_origin()
+        self.assertIn('configured owner', await self.command())
+        for value in (False, 'true', 1, None):
+            with self.subTest(value=value):
+                self.ctx.settings['allow_unencrypted_origin'] = value
+                self.assertIn('configured owner', await self.command())
+        self.assertFalse(self.hs.creates)
+        self.assertFalse((self.home / 'plugin-data').exists())
+
+    async def test_opt_in_plaintext_creates_only_one_encrypted_workroom(self):
+        self.plaintext_origin()
+        self.ctx.settings['allow_unencrypted_origin'] = True
+        self.assertIn('Workroom ready', await self.command())
+        self.assertIn('Workroom ready', await self.command())
+        payload, = self.hs.creates
+        self.assertEqual(payload['invite'], [OWNER])
+        self.assertEqual(payload['preset'], 'private_chat')
+        self.assertIn({'type':'m.room.encryption','state_key':'','content':{'algorithm':ALGORITHM}},
+                      payload['initial_state'])
+
+    async def test_opt_in_checks_the_native_plaintext_command(self):
+        self.ctx.settings['allow_unencrypted_origin'] = True
+        for content in ({'body':'/workroom Different title'}, {'body':'!other A workroom'},
+                        {'msgtype':'m.notice'}, {'m.relates_to':{'rel_type':'m.replace'}},
+                        {'body':'!workroom\nA workroom'}):
+            with self.subTest(content=content):
+                self.plaintext_origin(**content)
+                self.assertIn('configured owner', await self.command())
+        self.plaintext_origin(body='/workroom A workroom')
+        self.assertIn('Workroom ready', await self.command())
+        self.assertEqual(len(self.hs.creates), 1)
+
+    async def test_opt_in_does_not_relax_origin_identity_or_membership(self):
+        self.ctx.settings['allow_unencrypted_origin'] = True
+        self.plaintext_origin()
+        valid = self.hs.alter_event.copy()
+        for alteration in ({'sender':'@other:example.test'}, {'room_id': DEST}, {'event_id':'$other'},
+                           {'origin_server_ts':0}, {'unsigned':{'redacted_because':{}}}, {'state_key':''}):
+            with self.subTest(alteration=alteration):
+                self.hs.alter_event = valid | alteration
+                self.assertIn('configured owner', await self.command())
+        self.hs.alter_event = valid
+        for rule in ('public','knock'):
+            self.hs.origin_join_rule = rule
+            self.assertIn('configured owner', await self.command())
+        self.hs.origin_join_rule = 'invite'
+        for membership in ('join','invite','knock'):
+            self.hs.extra_members = [state_event('m.room.member', {'membership': membership}, '@third:example.test')]
+            self.assertIn('configured owner', await self.command())
+        self.assertFalse(self.hs.creates)
+
+    async def test_opt_in_never_accepts_plaintext_in_a_room_marked_encrypted(self):
+        self.ctx.settings['allow_unencrypted_origin'] = True
+        self.plaintext_origin()
+        for room_encryption in ({'algorithm': ALGORITHM}, {'algorithm':'other'}, {}):
+            self.hs.extra_members = [state_event('m.room.encryption', room_encryption)]
+            self.assertIn('configured owner', await self.command())
         self.assertFalse(self.hs.creates)
 
     async def test_duplicate_delivery_and_concurrent_dispatch_send_one_post(self):
